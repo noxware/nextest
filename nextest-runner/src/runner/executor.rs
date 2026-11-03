@@ -11,7 +11,10 @@
 //! just a better abstraction, it also provides a better user experience (less
 //! inconsistent state).
 
-use super::{ChildPid, HandleSignalResult, Interceptor, VersionEnvVars};
+use super::{
+    ChildPid, HandleSignalResult, Interceptor, VersionEnvVars,
+    persistent_wrapper::{OutputMode, RequestKind, ResponseKind, Wrappers},
+};
 use crate::{
     config::{
         core::EvaluatableProfile,
@@ -65,6 +68,7 @@ use tracing::{debug, instrument};
 
 #[derive(Debug)]
 pub(super) struct ExecutorContext<'a> {
+    pub(super) wrappers: Wrappers<'a>,
     run_id: ReportUuid,
     profile: &'a EvaluatableProfile<'a>,
     test_list: &'a TestList<'a>,
@@ -97,6 +101,7 @@ impl<'a> ExecutorContext<'a> {
         version_env_vars: VersionEnvVars,
     ) -> Self {
         Self {
+            wrappers: Wrappers::default(),
             run_id,
             profile,
             test_list,
@@ -734,6 +739,126 @@ impl<'a> ExecutorContext<'a> {
         req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
     ) -> Result<InternalExecuteStatus<'a>, ChildStartError> {
         let ctx = self.test_execute_context();
+        let persistent = test
+            .settings
+            .run_wrapper()
+            .filter(|wrapper| wrapper.persistent);
+        // Target runners and interceptors need actual execution, even with a cached result.
+        let eligible = self
+            .target_runner
+            .for_build_platform(test.test_instance.suite_info.build_platform)
+            .is_none()
+            && matches!(self.interceptor, Interceptor::None);
+        let mut attempt = None;
+        if let Some(config) = persistent.filter(|_| eligible) {
+            let client = wait_for_wrapper(
+                &test,
+                stopwatch,
+                req_rx,
+                self.wrappers.get(config, self.test_list),
+            )
+            .await
+            .map_err(ChildStartError::PersistentRunWrapper)?;
+            let session = client.attempt();
+            let force = test.retry_data.attempt > 1 || test.stress_index.is_some();
+            let args = test.test_instance.command_line(
+                &ctx,
+                self.test_list,
+                None,
+                test.settings.run_extra_args(),
+            );
+            let (response, cached_output) = wait_for_wrapper(
+                &test,
+                stopwatch,
+                req_rx,
+                session.lookup(
+                    RequestKind::Lookup {
+                        binary: test.test_instance.suite_info.binary_path.to_string(),
+                        binary_id: test.test_instance.suite_info.binary_id.to_string(),
+                        test_name: test.test_instance.name.to_string(),
+                        args: args.into_iter().skip(1).collect(),
+                        cwd: test.test_instance.suite_info.cwd.to_string(),
+                        force,
+                        capture: OutputMode::new(self.capture_strategy),
+                    },
+                    self.capture_strategy,
+                ),
+            )
+            .await
+            .map_err(ChildStartError::PersistentRunWrapper)?;
+            match response {
+                ResponseKind::Hit { report } if !force => {
+                    return Ok(InternalExecuteStatus {
+                        test,
+                        slow_after: None,
+                        result: ExecutionResult::Pass,
+                        output: ChildExecutionOutput::Output {
+                            result: Some(ExecutionResult::Pass),
+                            output: cached_output,
+                            errors: None,
+                        },
+                        run_wrapper_report: Some(report),
+                        stopwatch_end: stopwatch.snapshot(),
+                    });
+                }
+                ResponseKind::Run => attempt = Some(session),
+                _ => {
+                    return Err(ChildStartError::PersistentRunWrapper(Arc::new(
+                        std::io::Error::other("unexpected persistent wrapper lookup response"),
+                    )));
+                }
+            }
+        }
+        let mut status = self
+            .run_test_process(test.clone(), stopwatch, resp_tx, req_rx)
+            .await?;
+        if let Some(attempt) = attempt {
+            let ChildExecutionOutput::Output { output, .. } = &status.output else {
+                unreachable!("process output is present");
+            };
+            let response = wait_for_wrapper(
+                &test,
+                stopwatch,
+                req_rx,
+                attempt.complete(matches!(status.result, ExecutionResult::Pass), output),
+            )
+            .await
+            .and_then(|response| match response {
+                ResponseKind::Recorded { report } => Ok(report),
+                _ => Err(Arc::new(std::io::Error::other(
+                    "unexpected persistent wrapper completion response",
+                ))),
+            });
+            match response {
+                Ok(report) => status.run_wrapper_report = report,
+                Err(error) => {
+                    if status.result.is_success() {
+                        status.result = ExecutionResult::ExecFail;
+                    }
+                    if let ChildExecutionOutput::Output { result, errors, .. } = &mut status.output
+                    {
+                        *result = Some(status.result);
+                        let mut all = errors
+                            .take()
+                            .map_or_else(Vec::new, |errors| errors.iter().cloned().collect());
+                        all.push(ChildError::PersistentRunWrapper(error));
+                        *errors = ErrorList::new(UnitKind::WAITING_ON_TEST_MESSAGE, all);
+                    }
+                }
+            }
+        }
+        status.stopwatch_end = stopwatch.snapshot();
+        Ok(status)
+    }
+
+    async fn run_test_process(
+        &self,
+        test: TestPacket<'a>,
+        stopwatch: &mut StopwatchStart,
+        resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
+        req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
+    ) -> Result<InternalExecuteStatus<'a>, ChildStartError> {
+        let ctx = self.test_execute_context();
         let mut cmd = test.test_instance.make_command(
             &ctx,
             self.test_list,
@@ -753,6 +878,14 @@ impl<'a> ExecutorContext<'a> {
             .as_ref()
             .map(|dir| dir.path().join("report.json"));
         let command_mut = cmd.command_mut();
+        if let Some(config) = test
+            .settings
+            .run_wrapper()
+            .filter(|wrapper| wrapper.persistent)
+        {
+            config.command.env.apply_env(command_mut);
+            command_mut.env_remove(RUN_WRAPPER_REPORT_ENV);
+        }
         if let Some(path) = &wrapper_report_path {
             command_mut.env(RUN_WRAPPER_REPORT_ENV, path);
         }
@@ -859,12 +992,23 @@ impl<'a> ExecutorContext<'a> {
             );
         }
 
+        let forward_output = test
+            .settings
+            .run_wrapper()
+            .is_some_and(|wrapper| wrapper.persistent)
+            && matches!(self.capture_strategy, CaptureStrategy::None)
+            && matches!(self.interceptor, Interceptor::None);
+        let capture_strategy = if forward_output {
+            CaptureStrategy::Split
+        } else {
+            self.capture_strategy
+        };
         let crate::test_command::Child {
             mut child,
             child_fds,
         } = cmd
             .spawn(
-                self.capture_strategy,
+                capture_strategy,
                 self.interceptor.should_passthrough_stdin(),
             )
             .map_err(|error| ChildStartError::Spawn(Arc::new(error)))?;
@@ -915,6 +1059,7 @@ impl<'a> ExecutorContext<'a> {
         let _ = super::os::assign_process_to_job(&child, job.as_ref());
 
         let mut child_acc = ChildAccumulator::new(child_fds);
+        child_acc.forward_output = forward_output;
 
         let mut status: Option<ExecutionResult> = None;
         let slow_timeout = test.settings.slow_timeout();
@@ -1680,6 +1825,60 @@ fn create_execution_result(
         ExecutionResult::Fail {
             failure_status: FailureStatus::extract(exit_status),
             leaked,
+        }
+    }
+}
+
+fn empty_wrapper_output(result: Option<ExecutionResult>) -> ChildExecutionOutput {
+    ChildExecutionOutput::Output {
+        result,
+        output: ChildOutput::Split(ChildSplitOutput {
+            stdout: None,
+            stderr: None,
+        }),
+        errors: None,
+    }
+}
+
+async fn wait_for_wrapper<'a, T>(
+    test: &TestPacket<'a>,
+    stopwatch: &mut StopwatchStart,
+    req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
+    future: impl Future<Output = Result<T, Arc<std::io::Error>>>,
+) -> Result<T, Arc<std::io::Error>> {
+    tokio::pin!(future);
+    let mut deadline = std::pin::pin!(crate::time::pausable_sleep(Duration::from_secs(30)));
+    loop {
+        tokio::select! {
+            result = &mut future, if !deadline.is_paused() => return result,
+            _ = &mut deadline => return Err(Arc::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut, "persistent wrapper did not respond within 30 seconds",
+            ))),
+            request = req_rx.recv() => match request {
+                #[cfg(unix)]
+                Some(RunUnitRequest::Signal(SignalRequest::Stop(tx))) => {
+                    deadline.as_mut().pause();
+                    stopwatch.pause();
+                    let _ = tx.send(());
+                }
+                #[cfg(unix)]
+                Some(RunUnitRequest::Signal(SignalRequest::Continue)) => {
+                    if deadline.is_paused() {
+                        deadline.as_mut().resume();
+                        stopwatch.resume();
+                    }
+                }
+                Some(RunUnitRequest::Signal(SignalRequest::Shutdown(_))) | None => {
+                    return Err(Arc::new(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled while waiting for persistent wrapper")));
+                }
+                Some(RunUnitRequest::OtherCancel) => {}
+                Some(RunUnitRequest::Query(RunUnitQuery::GetInfo(tx))) => {
+                    let _ = tx.send(test.info_response(
+                        UnitState::WaitingForWrapper { time_taken: stopwatch.snapshot().active },
+                        empty_wrapper_output(None),
+                    ));
+                }
+            }
         }
     }
 }

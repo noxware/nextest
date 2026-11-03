@@ -813,6 +813,10 @@ impl Default for SetupScriptJunitConfig {
 #[cfg_attr(feature = "config-schema", schemars(deny_unknown_fields))]
 #[serde(rename_all = "kebab-case")]
 pub struct WrapperScriptConfig {
+    /// Start one process per run and exchange framed JSON over stdin and stdout.
+    #[serde(default)]
+    pub persistent: bool,
+
     /// The command to run as the wrapper.
     pub command: ScriptCommand,
 

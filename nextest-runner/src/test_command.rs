@@ -283,6 +283,23 @@ fn spawn_process(cmd: std::process::Command) -> std::io::Result<tokio::process::
     tokio::process::Command::from(cmd).spawn()
 }
 
+/// Starts a persistent peer with duplex pipes under the same spawn lock as tests.
+pub(crate) fn spawn_persistent(
+    mut cmd: std::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    let _guard = SPAWN_INHERITS_PIPES.then(|| {
+        PROCESS_SPAWN_LOCK
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    });
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+    tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+}
+
 pub(crate) fn spawn_piped(
     mut cmd: std::process::Command,
     capture_stdout: bool,

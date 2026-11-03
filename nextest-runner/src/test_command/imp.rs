@@ -8,7 +8,7 @@ use crate::{
 };
 use bytes::BytesMut;
 use std::{
-    io::{self, PipeReader},
+    io::{self, PipeReader, Write},
     process::Stdio,
     sync::Arc,
 };
@@ -153,6 +153,7 @@ fn is_done_opt<R: AsyncRead + Unpin>(reader: Option<&FusedBufReader<R>>) -> bool
 
 /// Output and result accumulator for a child process.
 pub(crate) struct ChildAccumulator {
+    pub(crate) forward_output: bool,
     // TODO: it would be nice to also store the tokio::process::Child here, and
     // for `fill_buf` to select over it.
     pub(crate) fds: ChildFds,
@@ -164,6 +165,7 @@ impl ChildAccumulator {
     pub(crate) fn new(fds: ChildFds) -> Self {
         let output = fds.make_acc();
         Self {
+            forward_output: false,
             fds,
             output,
             errors: Vec::new(),
@@ -171,7 +173,34 @@ impl ChildAccumulator {
     }
 
     pub(crate) async fn fill_buf(&mut self) {
+        let before = if self.forward_output {
+            self.output.split_lengths()
+        } else {
+            (0, 0)
+        };
         let res = self.fds.fill_buf(&mut self.output).await;
+        if self.forward_output
+            && let ChildOutputMut::Split { stdout, stderr } = &self.output
+        {
+            let result = (|| -> io::Result<()> {
+                if let Some(bytes) = stdout {
+                    let mut out = io::stdout().lock();
+                    out.write_all(&bytes[before.0..])?;
+                    out.flush()?;
+                }
+                if let Some(bytes) = stderr {
+                    let mut out = io::stderr().lock();
+                    out.write_all(&bytes[before.1..])?;
+                    out.flush()?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.errors
+                    .push(ChildFdError::ForwardOutput(Arc::new(error)));
+                self.forward_output = false;
+            }
+        }
         if let Err(error) = res {
             self.errors.push(error);
         }
@@ -290,6 +319,16 @@ pub(crate) enum ChildOutputMut {
 }
 
 impl ChildOutputMut {
+    fn split_lengths(&self) -> (usize, usize) {
+        match self {
+            Self::Split { stdout, stderr } => (
+                stdout.as_ref().map_or(0, |b| b.len()),
+                stderr.as_ref().map_or(0, |b| b.len()),
+            ),
+            Self::Combined(_) => (0, 0),
+        }
+    }
+
     fn as_split_mut(&mut self) -> (Option<&mut BytesMut>, Option<&mut BytesMut>) {
         match self {
             Self::Split { stdout, stderr } => (stdout.as_mut(), stderr.as_mut()),

@@ -472,6 +472,10 @@ pub struct TestPriorityOutOfRange {
 /// An execution error occurred while attempting to start a test.
 #[derive(Clone, Debug, Error)]
 pub enum ChildStartError {
+    /// Communication with a persistent run wrapper failed.
+    #[error("error communicating with persistent run wrapper")]
+    PersistentRunWrapper(#[source] Arc<std::io::Error>),
+
     /// An error occurred while creating a temporary path for a setup script.
     #[error("error creating temporary path for setup script")]
     SetupScriptTempPath(#[source] Arc<std::io::Error>),
@@ -783,6 +787,10 @@ where
 /// An error was returned while managing a child process or reading its output.
 #[derive(Clone, Debug, Error)]
 pub enum ChildError {
+    /// Communication with a persistent run wrapper failed.
+    #[error("error communicating with persistent run wrapper")]
+    PersistentRunWrapper(#[source] Arc<std::io::Error>),
+
     /// An error occurred while reading from a child file descriptor.
     #[error(transparent)]
     Fd(#[from] ChildFdError),
@@ -805,6 +813,10 @@ pub enum ChildError {
 /// An error was returned while reading from child a file descriptor.
 #[derive(Clone, Debug, Error)]
 pub enum ChildFdError {
+    /// Forwarding captured output to the terminal failed.
+    #[error("error forwarding test output")]
+    ForwardOutput(#[source] Arc<std::io::Error>),
+
     /// An error occurred while reading standard output.
     #[error("error reading standard output")]
     ReadStdout(#[source] Arc<std::io::Error>),
@@ -1400,6 +1412,10 @@ pub enum FromMessagesError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CreateTestListError {
+    /// Persistent wrappers only support test execution.
+    #[error("a persistent wrapper cannot be used as a list wrapper")]
+    PersistentListWrapper,
+
     /// The proposed cwd for a process is not a directory.
     #[error(
         "for `{binary_id}`, current directory `{cwd}` is not a directory\n\

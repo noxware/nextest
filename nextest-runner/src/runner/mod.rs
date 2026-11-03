@@ -14,6 +14,7 @@ mod dispatcher;
 mod executor;
 mod imp;
 mod internal_events;
+mod persistent_wrapper;
 mod script_helpers;
 mod wrapper_report;
 

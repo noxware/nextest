@@ -100,3 +100,10 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "persistent-wrapper"
+path = "test-helpers/persistent-wrapper.rs"
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

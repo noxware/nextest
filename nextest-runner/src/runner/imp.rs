@@ -659,6 +659,7 @@ impl<'a> TestRunnerInner<'a> {
             )?;
         }
 
+        self.runtime.block_on(executor_cx.wrappers.shutdown());
         Ok(dispatcher_cx.run_finished())
     }
 

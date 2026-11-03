@@ -1391,6 +1391,12 @@ impl RustTestArtifact<'_> {
         list_settings: &ListSettings<'_>,
         runner: Option<&PlatformRunner>,
     ) -> Result<String, CreateTestListError> {
+        if list_settings
+            .list_wrapper()
+            .is_some_and(|wrapper| wrapper.persistent)
+        {
+            return Err(CreateTestListError::PersistentListWrapper);
+        }
         let mut cli = TestCommandCli::default();
         cli.apply_wrappers(
             list_settings.list_wrapper(),
@@ -1641,7 +1647,12 @@ impl<'a> TestInstance<'a> {
         interceptor: &Interceptor,
     ) -> TestCommand {
         // TODO: non-rust tests
-        let cli = self.compute_cli(ctx, test_list, wrapper_script, extra_args);
+        let cli = self.compute_cli(
+            ctx,
+            test_list,
+            wrapper_script.filter(|wrapper| !wrapper.persistent),
+            extra_args,
+        );
 
         let lctx = LocalExecuteContext {
             phase: TestCommandPhase::Run,
@@ -1676,8 +1687,13 @@ impl<'a> TestInstance<'a> {
         wrapper_script: Option<&WrapperScriptConfig>,
         extra_args: &[String],
     ) -> Vec<String> {
-        self.compute_cli(ctx, test_list, wrapper_script, extra_args)
-            .to_owned_cli()
+        self.compute_cli(
+            ctx,
+            test_list,
+            wrapper_script.filter(|wrapper| !wrapper.persistent),
+            extra_args,
+        )
+        .to_owned_cli()
     }
 
     fn compute_cli(
@@ -2495,6 +2511,7 @@ mod tests {
                 PlatformRunnerSource::Env("fake".to_owned()),
             );
             let wrapper_ignore = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "wrapper".into(),
                     args: Vec::new(),
@@ -2536,6 +2553,7 @@ mod tests {
             )]))
             .expect("valid env var keys");
             let wrapper_around = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "wrapper".into(),
                     args: Vec::new(),
@@ -2572,6 +2590,7 @@ mod tests {
                 PlatformRunnerSource::Env("fake".to_owned()),
             );
             let wrapper_within = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "wrapper".into(),
                     args: Vec::new(),
@@ -2609,6 +2628,7 @@ mod tests {
                 PlatformRunnerSource::Env("fake".to_owned()),
             );
             let wrapper_overrides = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "wrapper".into(),
                     args: Vec::new(),
@@ -2639,6 +2659,7 @@ mod tests {
         // fallback, env is applied.
         {
             let wrapper_overrides = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "wrapper".into(),
                     args: Vec::new(),
@@ -2671,6 +2692,7 @@ mod tests {
         // Test wrapper with args
         {
             let wrapper_with_args = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "wrapper".into(),
                     args: vec!["--flag".to_string(), "value".to_string()],
@@ -2722,6 +2744,7 @@ mod tests {
         // Test wrapper with ScriptCommandRelativeTo::WorkspaceRoot
         {
             let wrapper_relative_to_workspace_root = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "abc/def/my-wrapper".into(),
                     args: vec!["--verbose".to_string()],
@@ -2761,6 +2784,7 @@ mod tests {
         // Test wrapper with ScriptCommandRelativeTo::Target
         {
             let wrapper_relative_to_target = WrapperScriptConfig {
+                persistent: false,
                 command: ScriptCommand {
                     program: "abc/def/my-wrapper".into(),
                     args: vec!["--verbose".to_string()],

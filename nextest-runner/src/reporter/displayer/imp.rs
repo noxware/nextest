@@ -2085,6 +2085,13 @@ impl<'a> DisplayReporterImpl<'a> {
     ) -> io::Result<()> {
         let status_str = "status".style(self.styles.count);
         match state {
+            UnitState::WaitingForWrapper { time_taken } => {
+                writeln!(
+                    writer,
+                    "{status_str}: {attempt_str}waiting for persistent wrapper ({:.3}s)",
+                    time_taken.as_secs_f64()
+                )?;
+            }
             UnitState::Running {
                 pid,
                 time_taken,

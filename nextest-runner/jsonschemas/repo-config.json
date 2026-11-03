@@ -1410,6 +1410,11 @@
           "description": "The command to run as the wrapper.",
           "$ref": "#/$defs/ScriptCommand"
         },
+        "persistent": {
+          "description": "Start one process per run and exchange framed JSON over stdin and stdout.",
+          "type": "boolean",
+          "default": false
+        },
         "target-runner": {
           "description": "How this wrapper composes with a configured target runner.",
           "$ref": "#/$defs/WrapperScriptTargetRunner"

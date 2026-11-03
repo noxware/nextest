@@ -1668,6 +1668,12 @@ impl ChildOutputDescription {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 #[cfg_attr(test, derive(test_strategy::Arbitrary))]
 pub enum ChildStartErrorDescription {
+    /// Communication with a persistent run wrapper failed.
+    PersistentRunWrapper {
+        /// The source error.
+        source: SerializableError,
+    },
+
     /// An error occurred while creating a temporary path for a setup script.
     #[serde(rename = "temp-path")]
     SetupScriptTempPath {
@@ -1691,6 +1697,9 @@ pub enum ChildStartErrorDescription {
 impl fmt::Display for ChildStartErrorDescription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PersistentRunWrapper { .. } => {
+                write!(f, "error communicating with persistent run wrapper")
+            }
             Self::SetupScriptTempPath { .. } => {
                 write!(f, "error creating temporary path for setup script")
             }
@@ -1706,6 +1715,7 @@ impl fmt::Display for ChildStartErrorDescription {
 impl std::error::Error for ChildStartErrorDescription {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::PersistentRunWrapper { source } => Some(source),
             Self::SetupScriptTempPath { source }
             | Self::RunWrapperReportTempDir { source }
             | Self::Spawn { source } => Some(source),
@@ -1720,6 +1730,18 @@ impl std::error::Error for ChildStartErrorDescription {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 #[cfg_attr(test, derive(test_strategy::Arbitrary))]
 pub enum ChildErrorDescription {
+    /// Forwarding captured output to the terminal failed.
+    ForwardOutput {
+        /// The source error.
+        source: SerializableError,
+    },
+
+    /// Communication with a persistent run wrapper failed.
+    PersistentRunWrapper {
+        /// The source error.
+        source: SerializableError,
+    },
+
     /// An error occurred while reading standard output.
     ReadStdout {
         /// The source error.
@@ -1762,6 +1784,10 @@ pub enum ChildErrorDescription {
 impl fmt::Display for ChildErrorDescription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PersistentRunWrapper { .. } => {
+                write!(f, "error communicating with persistent run wrapper")
+            }
+            Self::ForwardOutput { .. } => write!(f, "error forwarding test output"),
             Self::ReadStdout { .. } => write!(f, "error reading standard output"),
             Self::ReadStderr { .. } => write!(f, "error reading standard error"),
             Self::ReadCombined { .. } => {
@@ -1783,7 +1809,9 @@ impl fmt::Display for ChildErrorDescription {
 impl std::error::Error for ChildErrorDescription {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ReadStdout { source }
+            Self::PersistentRunWrapper { source } => Some(source),
+            Self::ForwardOutput { source }
+            | Self::ReadStdout { source }
             | Self::ReadStderr { source }
             | Self::ReadCombined { source }
             | Self::Wait { source }
@@ -1976,6 +2004,9 @@ impl From<ChildOutput> for ChildOutputDescription {
 impl From<ChildStartError> for ChildStartErrorDescription {
     fn from(error: ChildStartError) -> Self {
         match error {
+            ChildStartError::PersistentRunWrapper(error) => Self::PersistentRunWrapper {
+                source: SerializableError::new(&*error),
+            },
             ChildStartError::SetupScriptTempPath(e) => Self::SetupScriptTempPath {
                 source: SerializableError::new(&*e),
             },
@@ -1992,6 +2023,12 @@ impl From<ChildStartError> for ChildStartErrorDescription {
 impl From<ChildError> for ChildErrorDescription {
     fn from(error: ChildError) -> Self {
         match error {
+            ChildError::PersistentRunWrapper(error) => Self::PersistentRunWrapper {
+                source: SerializableError::new(&*error),
+            },
+            ChildError::Fd(ChildFdError::ForwardOutput(e)) => Self::ForwardOutput {
+                source: SerializableError::new(&*e),
+            },
             ChildError::Fd(ChildFdError::ReadStdout(e)) => Self::ReadStdout {
                 source: SerializableError::new(&*e),
             },
@@ -2567,6 +2604,12 @@ pub struct TestInfoResponse<'a> {
 /// Part of information response requests.
 #[derive(Clone, Debug)]
 pub enum UnitState {
+    /// The unit is waiting for a persistent wrapper response.
+    WaitingForWrapper {
+        /// Time spent on this attempt so far.
+        time_taken: Duration,
+    },
+
     /// The unit is currently running.
     Running {
         /// The process ID.
@@ -2647,7 +2690,7 @@ impl UnitState {
             | UnitState::Exiting { .. }
             | UnitState::Terminating(_)
             | UnitState::Exited { .. } => true,
-            UnitState::DelayBeforeNextAttempt { .. } => false,
+            UnitState::DelayBeforeNextAttempt { .. } | UnitState::WaitingForWrapper { .. } => false,
         }
     }
 }
